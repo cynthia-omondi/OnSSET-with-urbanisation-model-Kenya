@@ -25,6 +25,9 @@ Both the MATLAB and Python scripts perform equivalent functionality and can be u
 
 The outputs of the regression model are intended to be integrated into the OnSSET workflow to inform urban–rural classification and scenario analysis
 
+## Citation
+Omondi, C. A. (2025). OnSSET with spatial changes in urbanisation in Kenya (v1.0.0). Zenodo. https://doi.org/10.5281/zenodo.17961683
+
 ## Contact
 For more information regarding the urbanisation model, its functionality and implementation
 please contact the author at dorcus70@gmail.com
