@@ -113,6 +113,35 @@ SET_WATER_DIST = 'WaterDist'
 LHV_DIESEL = 9.9445485  # (kWh/l) lower heating value
 HOURS_PER_YEAR = 8760
 
+# Defaults for urbanisation / population projection (overridden from the notebook)
+DEFAULT_URBAN_SCALING_PARAMS = {
+    'ElecPopRatio':      {'mu': 0.1866,  'sigma': 0.3619},
+    'GridDistCurrent_R': {'mu': 0.874,   'sigma': 2.7142},
+    'DistanceToUrban':   {'mu': 37.9866, 'sigma': 41.1088},
+    'Elevation1':        {'mu': 1420,    'sigma': 624.0154},
+    'RoadDist':          {'mu': 9.7461,  'sigma': 12.7298},
+    'PopDensity':        {'mu': 3640,    'sigma': 6650},
+    'WaterDist':         {'mu': 5.0863,  'sigma': 5.7878},
+}
+DEFAULT_URBAN_COEFFICIENTS = {
+    'RoadDist':          -0.07062,
+    'ElecPopRatio':       1.2218,
+    'GridDistCurrent_R': -0.20846,
+    'DistanceToUrban':   -0.45811,
+    'Elevation1':        -0.13544,
+    'PopDensity':         2.6344,
+    'WaterDist':         -0.06802,
+}
+# Features whose column name carries a year suffix (e.g. PopDensity2025)
+URBAN_YEAR_FEATURES = ['ElecPopRatio', 'GridDistCurrent_R', 'DistanceToUrban', 'PopDensity']
+
+# Default population growth assumptions (overridden from the notebook)
+DEFAULT_URBAN_GROWTH_RATE = 0.025      # 2.5% per year
+DEFAULT_PERIURBAN_GROWTH_RATE = 0.045  # 4.5% per year
+DEFAULT_RURAL_GROWTH_RATE = 0.018      # 1.8% per year
+DEFAULT_PERIURBAN_MIN_DIST_KM = 20
+DEFAULT_PERIURBAN_MAX_DIST_KM = 35
+
 
 class Technology:
     """
@@ -521,15 +550,17 @@ class Technology:
                                       productive_nodes)
 
         # Next calculate the network that is already there
+        # new_connections is in households, so convert to people before subtracting
+        existing_people = people - new_connections * num_people_per_hh
         cluster_mv_lines_length_existing, cluster_lv_lines_length_existing, no_of_service_transf_existing, \
             generation_per_year_existing, peak_load_existing, total_nodes_existing = \
-            self.distribution_network(np.maximum((people - new_connections), 1),
+            self.distribution_network(np.maximum(existing_people, 1),
                                       (total_energy_per_cell - energy_per_cell),
                                       num_people_per_hh, grid_cell_area, productive_nodes)
 
         # Then calculate the difference between the two
         mv_lines_distribution_length_additional = \
-            np.maximum(cluster_lv_lines_length_total - cluster_lv_lines_length_existing, 0)
+            np.maximum(cluster_mv_lines_length_total - cluster_mv_lines_length_existing, 0)
         total_lv_lines_length_additional = \
             np.maximum(cluster_lv_lines_length_total - cluster_lv_lines_length_existing, 0)
         num_transformers_additional = np.maximum(no_of_service_transf_total - no_of_service_transf_existing, 0)
@@ -575,11 +606,14 @@ class Technology:
                                                 mv_lines_distribution_length_additional,
                                                 mv_lines_distribution_length_new)
 
-        hv_lines_total_length = np.where((people != new_connections) & (prev_code < 3),
+        # Settlement already had (more than one household of) electrified population
+        partly_electrified = existing_people > num_people_per_hh
+
+        hv_lines_total_length = np.where(partly_electrified & (prev_code < 3),
                                          hv_lines_total_length_additional,
                                          hv_lines_total_length_new)
 
-        mv_lines_connection_length = np.where((people != new_connections) & (prev_code < 3),
+        mv_lines_connection_length = np.where(partly_electrified & (prev_code < 3),
                                               mv_lines_connection_length_additional,
                                               mv_lines_connection_length_new)
 
@@ -741,7 +775,6 @@ class SettlementProcessor:
                    'CommercialDemand', 'RoadDist', 'MGDist', 'X_deg', 'Y_deg']
 
         self.df['ElectrificationOrder'] = 0
-        self.df[SET_TRAVEL_HOURS] = self.df['TravelTime'] / 60
         self.df['PerHouseholdDemand'] = 0
 
         # 'Conflict', 'ElectrificationOrder', 'ResidentialDemandTier1', 'ResidentialDemandTier2', 'ResidentialDemandTier3', 'ResidentialDemandTier4', 'ResidentialDemandTier5', 'Commercial_Multiplier', 'ResidentialDemandTierCustomUrban', 'ResidentialDemandTierCustomRural',
@@ -753,21 +786,21 @@ class SettlementProcessor:
                              'ResidentialDemandTierCustomRural', 'ResidentialDemandTier1',
                              'ResidentialDemandTier2',
                              'ResidentialDemandTier3', 'ResidentialDemandTier4', 'ResidentialDemandTier5']:
-                        self.df[c].fillna(self.df[c].mode()[0], inplace=True)
+                        self.df[c] = self.df[c].fillna(self.df[c].mode()[0])
                         print(c + " contains null values. Filling with most common")
 
                     elif c in ['GHI', 'TravelTime', 'WindVel']:
-                        self.df[c].fillna(self.df[c].mean(), inplace=True)
+                        self.df[c] = self.df[c].fillna(self.df[c].mean())
                         print(c + " contains null values. Filling with mean")
 
                     elif c in ['NightLights', 'ElecPop', 'IsUrban', 'Elevation', 'Slope', 'Hydropower', 'HealthDemand',
                                'EducationDemand', 'AgriDemand', 'CommercialDemand', 'Conflict', 'ElectrificationOrder',
                                'RoadDist']:
-                        self.df[c].fillna(0, inplace=True)
+                        self.df[c] = self.df[c].fillna(0)
                         print(c + " contains null values. Filling with 0")
 
                     elif c in ['HydropowerDist', 'HydropowerFID']:
-                        self.df[c].fillna(9999, inplace=True)
+                        self.df[c] = self.df[c].fillna(9999)
                         print(c + " contains null values. Filling with 9999")
 
                     elif c in ['GridCellArea', 'Pop', 'id', 'Admin_1', 'PlannedHVLineDist', 'SubstationDist',
@@ -782,6 +815,9 @@ class SettlementProcessor:
                 else:
                     print(c + ' is missing from the csv file. Filling with 0 values')
                     self.df[c] = 0
+
+        # Calculated after the gap-filling above, so missing TravelTime values are filled first
+        self.df[SET_TRAVEL_HOURS] = self.df['TravelTime'] / 60
 
     def condition_df(self):
         """
@@ -983,7 +1019,7 @@ class SettlementProcessor:
         logging.info('Population calibration process')
         
         # Step 1: Change values of 1 to 0 in the urban classification
-        self.df[SET_URBAN].replace(1, 0, inplace=True)
+        self.df[SET_URBAN] = self.df[SET_URBAN].replace(1, 0)
         
         # Step 2: Calculate separate scaling factors for urban and rural areas
         urban_mask = self.df[SET_URBAN] > 1
@@ -1002,12 +1038,12 @@ class SettlementProcessor:
         rural_ratio = rural_actual / rural_current_pop if rural_current_pop > 0 else 0
         
         # Step 3: Apply different scaling to urban and rural areas
-        self.df[SET_POP_CALIB] = 0
+        self.df[SET_POP_CALIB] = 0.
         self.df.loc[urban_mask, SET_POP_CALIB] = self.df.loc[urban_mask, SET_POP] * urban_ratio
         self.df.loc[rural_mask, SET_POP_CALIB] = self.df.loc[rural_mask, SET_POP] * rural_ratio
         
         # Apply the same scaling to electrified population
-        self.df[SET_ELEC_POP_CALIB] = 0
+        self.df[SET_ELEC_POP_CALIB] = 0.
         self.df.loc[urban_mask, SET_ELEC_POP_CALIB] = self.df.loc[urban_mask, SET_ELEC_POP] * urban_ratio
         self.df.loc[rural_mask, SET_ELEC_POP_CALIB] = self.df.loc[rural_mask, SET_ELEC_POP] * rural_ratio
         
@@ -1032,7 +1068,9 @@ class SettlementProcessor:
         Calibrate the current electrification status
         """
 
-        self.df[SET_ELEC_POP_CALIB] = self.df[SET_ELEC_POP] * (self.df[SET_POP_CALIB].sum() / self.df[SET_POP].sum())
+        # Keep the separate urban/rural scaling from calibrate_current_pop_and_urban if it has been run
+        if SET_ELEC_POP_CALIB not in self.df.columns:
+            self.df[SET_ELEC_POP_CALIB] = self.df[SET_ELEC_POP] * (self.df[SET_POP_CALIB].sum() / self.df[SET_POP].sum())
 
         urban_pop = (self.df.loc[self.df[SET_URBAN] > 1, SET_POP_CALIB].sum())  # Total start year urban population
         rural_pop = (self.df.loc[self.df[SET_URBAN] <= 1, SET_POP_CALIB].sum())  # Total start year rural population
@@ -1048,7 +1086,7 @@ class SettlementProcessor:
         total_electrified = urban_electrified + rural_electrified
 
         # Ensure initially considered electrified population in settlement !> calibrated pop in settlement
-        self.df.loc[self.df[SET_ELEC_POP] > self.df[SET_POP_CALIB], SET_ELEC_POP] = self.df[SET_POP]
+        self.df[SET_ELEC_POP_CALIB] = np.minimum(self.df[SET_ELEC_POP_CALIB], self.df[SET_POP_CALIB])
 
         # REVIEW: The way this works now, for all urban or rural settlements that fit the conditioning.
         # The population SET_ELEC_POP is reduced by equal amount to match urban/rural national statistics respectively.
@@ -1334,10 +1372,8 @@ class SettlementProcessor:
 
         grid_capacity_limit -= grid_capacity.sum()
 
-        self.df['Densification_connections'] = self.df[SET_NEW_CONNECTIONS + "{}".format(year)] / self.df[
-            SET_NUM_PEOPLE_PER_HH]
-        grid_connect_limit -= sum(self.df.loc[prev_code == 1]['Densification_connections'])
-        del self.df['Densification_connections']
+        # NewConnections is already in households, so no further division by household size
+        grid_connect_limit -= self.df.loc[prev_code == 1, SET_NEW_CONNECTIONS + "{}".format(year)].sum()
 
         return pd.Series(grid_investment), pd.Series(grid_capacity), grid_capacity_limit, grid_connect_limit
 
@@ -1349,7 +1385,8 @@ class SettlementProcessor:
         filter_lcoe, filter_investment, filter_capacity, peak_load = \
             self.get_grid_lcoe(0, 0, 0, year, time_step, end_year, grid_calc, get_max_dist=True)
 
-        project_life = year - start_year
+        # Same horizon as Technology.get_lcoe (base year to end year, inclusive)
+        project_life = end_year - start_year + 1
         years = np.arange(project_life)
         step = (year - time_step) - start_year
         prev_code = self.df[SET_ELEC_FINAL_CODE + '{}'.format(year - time_step)]
@@ -2013,44 +2050,43 @@ class SettlementProcessor:
         self.df.loc[self.df[SET_HH_DEMAND] < tier_2, SET_TIER] = 1
 
     
-    def calculate_total_demand_per_settlement(self, year, time_step):
+    def calculate_total_demand_per_settlement(self, year, time_step, productive_demand=1):
         """this method calculates total demand for each settlement per year
 
         Arguments
         ---------
         year : int
+        time_step : int
+        productive_demand : int
+            1 to add productive-use demand (agri, commercial, health, education), 0 to leave it out
 
+        Notes
+        -----
+        NewConnections is in households, so household demand is multiplied by households throughout.
+        Productive demand is added for settlements that were not electrified in the previous step
+        (for already electrified settlements it is treated as already met).
         """
 
-        produse = self.df[SET_AGRI_DEMAND] + self.df[SET_COMMERCIAL_DEMAND] + self.df[SET_HEALTH_DEMAND] + self.df[
-            SET_EDU_DEMAND]
+        if productive_demand:
+            produse = self.df[SET_AGRI_DEMAND] + self.df[SET_COMMERCIAL_DEMAND] + self.df[SET_HEALTH_DEMAND] + \
+                self.df[SET_EDU_DEMAND]
+        else:
+            produse = 0
 
-        self.df.loc[self.df['SET_URBAN' + f"{year - time_step}"] == 0, SET_ENERGY_PER_CELL + "{}".format(year)] = \
-            self.df[SET_HH_DEMAND] * self.df[SET_NEW_CONNECTIONS + "{}".format(year)]
-        self.df.loc[self.df['SET_URBAN' + f"{year - time_step}"] == 1, SET_ENERGY_PER_CELL + "{}".format(year)] = \
-            self.df[SET_HH_DEMAND] * self.df[SET_NEW_CONNECTIONS + "{}".format(year)]
-        self.df.loc[self.df['SET_URBAN' + f"{year - time_step}"] == 2, SET_ENERGY_PER_CELL + "{}".format(year)] = \
-            self.df[SET_HH_DEMAND] * self.df[SET_NEW_CONNECTIONS + "{}".format(year)]
+        new_households = self.df[SET_NEW_CONNECTIONS + "{}".format(year)]
+        total_households = self.df[SET_POP + "{}".format(year)] / self.df[SET_NUM_PEOPLE_PER_HH]
+        unelectrified = self.df[SET_ELEC_FINAL_CODE + "{}".format(year - time_step)] == 99
 
-        self.df.loc[(self.df['SET_URBAN' + f"{year - time_step}"] == 0) & (self.df[SET_ELEC_FINAL_CODE + "{}".format(
-            year - time_step)] == 99), SET_ENERGY_PER_CELL + "{}".format(year)] = \
-            self.df[SET_HH_DEMAND] * self.df[SET_NEW_CONNECTIONS + "{}".format(year)] + produse
-        self.df.loc[(self.df['SET_URBAN' + f"{year - time_step}"] == 0) & (self.df[SET_ELEC_FINAL_CODE + "{}".format(
-            year - time_step)] == 99), SET_ENERGY_PER_CELL + "{}".format(year)] = \
-            self.df[SET_HH_DEMAND] * self.df[SET_NEW_CONNECTIONS + "{}".format(year)] + produse
-        self.df.loc[(self.df['SET_URBAN' + f"{year - time_step}"] == 0) & (self.df[SET_ELEC_FINAL_CODE + "{}".format(
-            year - time_step)] == 99), SET_ENERGY_PER_CELL + "{}".format(year)] = \
-            self.df[SET_HH_DEMAND] * self.df[SET_NEW_CONNECTIONS + "{}".format(year)] + produse
+        # Demand still to be met this step (all urban/rural classes: 0, 1 and 2)
+        self.df[SET_ENERGY_PER_CELL + "{}".format(year)] = self.df[SET_HH_DEMAND] * new_households
+        self.df.loc[unelectrified, SET_ENERGY_PER_CELL + "{}".format(year)] = \
+            (self.df[SET_HH_DEMAND] * new_households + produse)[unelectrified]
 
-        self.df.loc[self.df['SET_URBAN' + f"{year - time_step}"] == 0, SET_TOTAL_ENERGY_PER_CELL] = \
-            self.df[SET_HH_DEMAND] * self.df[SET_POP + "{}".format(year)] + produse
-        self.df.loc[self.df['SET_URBAN' + f"{year - time_step}"] == 1, SET_TOTAL_ENERGY_PER_CELL] = \
-            self.df[SET_HH_DEMAND] * self.df[SET_POP + "{}".format(year)] + produse
-        self.df.loc[self.df['SET_URBAN' + f"{year - time_step}"] == 2, SET_TOTAL_ENERGY_PER_CELL] = \
-            self.df[SET_HH_DEMAND] * self.df[SET_POP + "{}".format(year)] + produse
+        # Total demand in the settlement, including demand that is already met
+        self.df[SET_TOTAL_ENERGY_PER_CELL] = self.df[SET_HH_DEMAND] * total_households + produse
 
     def calculate_demand(self, year, num_people_per_hh_rural, num_people_per_hh_urban,
-                         time_step, urban_tier, rural_tier, start_year):
+                         time_step, urban_tier, rural_tier, start_year, productive_demand=1):
         """
         this method determines some basic parameters required in LCOE calculation
         it sets the basic scenario parameters that differ based on urban/rural so that they are in the table and
@@ -2065,16 +2101,18 @@ class SettlementProcessor:
         start_year: int
         urban_tier : int
         rural_tier : int
-        end_year_pop : int
         productive_demand : int
+            1 to include productive-use demand, 0 to leave it out
 
         """
-        if year == start_year + time_step:
-            self.df['SET_URBAN' + f"{start_year}"] = self.df['IsUrban'] # saving start year classification
-            
+        # Save the start year classification only once, so re-running the year loop doesn't overwrite it
+        # with a later (reclassified) IsUrban
+        if 'SET_URBAN' + f"{start_year}" not in self.df.columns:
+            self.df['SET_URBAN' + f"{start_year}"] = self.df[SET_URBAN]
+
         self.calculate_new_connections(year, time_step, num_people_per_hh_rural, num_people_per_hh_urban)
         self.set_residential_demand(rural_tier, urban_tier, year, time_step)
-        self.calculate_total_demand_per_settlement(year, time_step)
+        self.calculate_total_demand_per_settlement(year, time_step, productive_demand)
 
     @staticmethod
     def optimize_mini_grid(ghi_curve, temp, energy, tier, diesel_price, start_year, end_year,
@@ -2339,7 +2377,7 @@ class SettlementProcessor:
                                   num_people_per_hh=self.df[SET_NUM_PEOPLE_PER_HH],
                                   grid_cell_area=self.df[SET_GRID_CELL_AREA],
                                   capacity_factor=self.df[SET_WINDCF])
-        self.df[SET_LCOE_MG_WIND + "{}".format(year)].fillna(99, inplace=True)
+        self.df[SET_LCOE_MG_WIND + "{}".format(year)] = self.df[SET_LCOE_MG_WIND + "{}".format(year)].fillna(99)
 
         #if diesel_techs == 0:
         self.df[SET_LCOE_MG_DIESEL + "{}".format(year)] = 99
@@ -2607,9 +2645,12 @@ class SettlementProcessor:
 
             self.df['Intensification'] = np.where(self.df[SET_MV_DIST_PLANNED] < auto_densification, 1, 0)
 
+            # Already electrified first, then settlements inside the intensification buffer (1 before 0),
+            # then lowest investment per connection
             self.df.sort_values(by=[SET_ELEC_FINAL_CODE + "{}".format(year - time_step),
                                     'Intensification',
-                                    SET_INVEST_PER_CONNECTION + "{}".format(year)], inplace=True)
+                                    SET_INVEST_PER_CONNECTION + "{}".format(year)],
+                                ascending=[True, False, True], inplace=True)
 
             self.df['Elec_POP'] = self.df[SET_ELEC_POP + "{}".format(year - time_step)] + self.df[
                 SET_NEW_CONNECTIONS + "{}".format(year)] * self.df[SET_NUM_PEOPLE_PER_HH]
@@ -2677,11 +2718,13 @@ class SettlementProcessor:
 
             self.df['Intensification'] = np.where(self.df[SET_MV_DIST_PLANNED] < auto_densification, 1, 0)
 
-            self.df.sort_values(by=[SET_ELEC_FINAL_CODE + "{}".format(year - time_step),
+            # Single sort so the priority order is kept: pre-selected first, then already electrified,
+            # then settlements inside the intensification buffer, then lowest investment per connection
+            self.df.sort_values(by=['PreSelection' + "{}".format(year),
+                                    SET_ELEC_FINAL_CODE + "{}".format(year - time_step),
                                     'Intensification',
-                                    SET_INVEST_PER_CONNECTION + "{}".format(year)], inplace=True)
-
-            self.df.sort_values(by=['PreSelection' + "{}".format(year)], inplace=True, ascending=False) # ToDo does this work?
+                                    SET_INVEST_PER_CONNECTION + "{}".format(year)],
+                                ascending=[False, True, False, True], inplace=True)
 
             self.df['Elec_POP'] = self.df[SET_ELEC_POP + "{}".format(year - time_step)] + self.df[
                 SET_NEW_CONNECTIONS + "{}".format(year)] * self.df[SET_NUM_PEOPLE_PER_HH]
@@ -2703,10 +2746,11 @@ class SettlementProcessor:
 
         elif choice == 5:
             # Prioritize already electrified settlements first, then lowest investment per connection
-            self.df.sort_values(by=[SET_ELEC_FINAL_CODE + "{}".format(year - time_step),
-                                    SET_INVEST_PER_CONNECTION + "{}".format(year)], inplace=True)
-
-            self.df.sort_values(by=['PreSelection' + "{}".format(year)], inplace=True, ascending=False)  # ToDo does this work?
+            # Single sort so the priority order is kept
+            self.df.sort_values(by=['PreSelection' + "{}".format(year),
+                                    SET_ELEC_FINAL_CODE + "{}".format(year - time_step),
+                                    SET_INVEST_PER_CONNECTION + "{}".format(year)],
+                                ascending=[False, True, True], inplace=True)
 
             self.df['Elec_POP'] = self.df[SET_ELEC_POP + "{}".format(year - time_step)] + self.df[
                 SET_NEW_CONNECTIONS + "{}".format(year)] * self.df[SET_NUM_PEOPLE_PER_HH]
@@ -2757,8 +2801,9 @@ class SettlementProcessor:
 
         new_grid_cap = self.df.loc[(self.df[SET_ELEC_FINAL_CODE + "{}".format(year - time_step)] <= 2), SET_NEW_CAPACITY + "{}".format(year)].sum()
 
-        connect_factor = grid_connect_limit / new_grid_conn
-        cap_factor = grid_cap_limit / new_grid_cap
+        # Guard against division by zero when there are no new grid connections / capacity
+        connect_factor = grid_connect_limit / new_grid_conn if new_grid_conn > 0 else np.inf
+        cap_factor = grid_cap_limit / new_grid_cap if new_grid_cap > 0 else np.inf
 
         factor = min(connect_factor, cap_factor)
 
@@ -2773,8 +2818,12 @@ class SettlementProcessor:
                 self.df.loc[self.df[SET_MIN_OVERALL + "{}".format(year)] == SET_LCOE_GRID + "{}".format(year), SET_NEW_CAPACITY + "{}".format(year)] *= factor
                 self.df.loc[self.df[SET_MIN_OVERALL + "{}".format(year)] == SET_LCOE_GRID + "{}".format(year), SET_INVESTMENT_COST + "{}".format(year)] *= factor
 
-            self.df.loc[self.df[SET_MIN_OVERALL + "{}".format(year)] == 1, SET_ELEC_POP + "{}".format(year)] = \
-                self.df[SET_POP + "{}".format(year - time_step)] + self.df[SET_NEW_CONNECTIONS + "{}".format(year)]
+            # Update electrified population of grid settlements: previous electrified people
+            # plus (scaled) new connections, converted from households to people
+            grid_rows = self.df[SET_MIN_OVERALL + "{}".format(year)] == SET_LCOE_GRID + "{}".format(year)
+            self.df.loc[grid_rows, SET_ELEC_POP + "{}".format(year)] = \
+                self.df[SET_ELEC_POP + "{}".format(year - time_step)] + \
+                self.df[SET_NEW_CONNECTIONS + "{}".format(year)] * self.df[SET_NUM_PEOPLE_PER_HH]
 
     def calc_summaries(self, df_summary, sumtechs, tech_codes, year, base_year):
 
@@ -2888,45 +2937,49 @@ class SettlementProcessor:
         
         return self.df
     
-    def calibrate_logistic_urban(self, urban_ratio_start_year, urban_ratio_end_year, start_year, current_year, end_year, time_step):
+    def calibrate_logistic_urban(self, urban_ratio_start_year, urban_ratio_end_year, start_year, current_year, end_year,
+                                 time_step, scaling_params=None, coefficients=None):
         """
         Calibrate urban classification using logistic regression coefficients with feature scaling.
-    
+
         Parameters:
         - urban_ratio_start_year: Urban population ratio at the start year
         - urban_ratio_end_year: Projected urban population ratio for the end year
         - end_year: Final year of projection
-    
+        - scaling_params: dict {feature: {'mu': .., 'sigma': ..}} using base feature names (no year suffix).
+          Defaults to DEFAULT_URBAN_SCALING_PARAMS.
+        - coefficients: dict {feature: coefficient} using base feature names (no year suffix).
+          Defaults to DEFAULT_URBAN_COEFFICIENTS.
+
         Returns:
         - Modified DataFrame with urban classification
         """
-            
+
         if f"DistanceToUrban{current_year}" not in self.df.columns:
             self.df['DistanceToUrban' + f"{current_year}"] = np.inf
         if f"GridDistCurrent_R{current_year}" not in self.df.columns:
             self.df['GridDistCurrent_R' + f"{current_year}"] = np.inf
-    
-        # Updated scaling parameters with precise values
-        scaling_params = {
-            f"ElecPopRatio{current_year}": {'mu': 0.1866, 'sigma': 0.3619},
-            f"GridDistCurrent_R{current_year}": {'mu': 0.874, 'sigma': 2.7142},
-            f"DistanceToUrban{current_year}": {'mu': 37.9866, 'sigma': 41.1088},
-            'Elevation1': {'mu': 1.42E+03, 'sigma': 624.0154},
-            'RoadDist': {'mu': 9.7461, 'sigma': 12.7298},
-            f"PopDensity{current_year}": {'mu': 3.64E+03, 'sigma': 6.65E+03},
-            'WaterDist': {'mu': 5.0863, 'sigma': 5.7878}
-        }
-    
-        # Logistic regression coefficients (no intercept)
-        coefficients = {
-            'RoadDist': -0.20846,
-            f"ElecPopRatio{current_year}": 1.2218,
-            f"DistanceToUrban{current_year}": -0.45811,
-            'Elevation1': -0.13544,
-            f"DistanceToUrban{current_year}": -0.07062,
-            f"PopDensity{current_year}": 2.6344,
-            'WaterDist': -0.06802
-        }
+
+        if scaling_params is None:
+            scaling_params = DEFAULT_URBAN_SCALING_PARAMS
+        if coefficients is None:
+            coefficients = DEFAULT_URBAN_COEFFICIENTS
+
+        # Fail loudly on typos: an unknown key would otherwise be silently skipped
+        known = set(DEFAULT_URBAN_SCALING_PARAMS)
+        unknown = (set(scaling_params) | set(coefficients)) - known
+        if unknown:
+            raise ValueError(f"Unknown urbanisation feature(s): {unknown}. Valid names: {sorted(known)}")
+        missing_scaling = set(coefficients) - set(scaling_params)
+        if missing_scaling:
+            raise ValueError(f"Coefficient given without mu/sigma for: {missing_scaling}")
+
+        # Map base names from the notebook to this year's column names
+        def col(name):
+            return f"{name}{current_year}" if name in URBAN_YEAR_FEATURES else name
+
+        scaling_params = {col(k): v for k, v in scaling_params.items()}
+        coefficients = {col(k): v for k, v in coefficients.items()}
     
         # Prepare features for logistic regression
         # Calculate additional derived features
@@ -3005,23 +3058,32 @@ class SettlementProcessor:
         self.df['SET_URBAN' + f"{current_year}"] = self.df[SET_URBAN] #save classification for each year
         return self.df
         
-    def project_pop_yearly_growth(self, pop_future, current_year, start_year, years_of_analysis, time_step, pop_start_year, end_year):
+    def project_pop_yearly_growth(self, pop_future, current_year, start_year, years_of_analysis, time_step,
+                                  pop_start_year, end_year,
+                                  urban_growth_rate=DEFAULT_URBAN_GROWTH_RATE,
+                                  periurban_growth_rate=DEFAULT_PERIURBAN_GROWTH_RATE,
+                                  rural_growth_rate=DEFAULT_RURAL_GROWTH_RATE,
+                                  periurban_min_dist_km=DEFAULT_PERIURBAN_MIN_DIST_KM,
+                                  periurban_max_dist_km=DEFAULT_PERIURBAN_MAX_DIST_KM):
         """
-        Projects population based on differentiated yearly growth rates:
-        - Urban areas (SET_URBAN == 2): 2.5%
-        - Peri-urban areas (20-35km from urban): 4.5%
-        - Rural areas: 1.8%
-        Scales rates to ensure total population targets are met.
+        Projects population based on differentiated yearly growth rates (set from the notebook):
+        - Urban areas (SET_URBAN == 2): urban_growth_rate
+        - Peri-urban areas (periurban_min_dist_km to periurban_max_dist_km from urban): periurban_growth_rate
+        - Rural areas: rural_growth_rate
+        Rates are annual decimals (0.025 = 2.5%). They are scaled by a common factor so the
+        total population target is met, i.e. they set the split of growth between groups.
+        """
 
-        """  
-        
+        if periurban_min_dist_km > periurban_max_dist_km:
+            raise ValueError("periurban_min_dist_km must be less than or equal to periurban_max_dist_km")
+
         # --- Find the previous step population column ---
         base_pop_col = SET_POP + f"{current_year - time_step}"
-    
+
         # --- Base growth rates ---
-        urban_growth = 1.025 ** time_step  # 2.5% for urban areas
-        periurban_growth = 1.045 ** time_step  # 4.5% for peri-urban (20-35km)
-        rural_growth = 1.018 ** time_step  # 1.8% for rural areas
+        urban_growth = (1 + urban_growth_rate) ** time_step
+        periurban_growth = (1 + periurban_growth_rate) ** time_step
+        rural_growth = (1 + rural_growth_rate) ** time_step
 
         if f"DistanceToUrban{current_year}" not in self.df.columns:
             self.df['DistanceToUrban' + f"{current_year}"] = np.inf            
@@ -3030,7 +3092,9 @@ class SettlementProcessor:
         # --- Calculate scaling factor to meet overall target ---
         # First calculate what the total pop would be with base rates      
         urban_mask = (self.df['SET_URBAN' + f"{current_year - time_step}"] == 2)
-        periurban_mask = (~urban_mask) & (self.df['DistanceToUrban' + f"{current_year}"] >= 20) & (self.df['DistanceToUrban' + f"{current_year}"] <= 35)
+        dist_col = 'DistanceToUrban' + f"{current_year}"
+        periurban_mask = (~urban_mask) & (self.df[dist_col] >= periurban_min_dist_km) & \
+                         (self.df[dist_col] <= periurban_max_dist_km)
         rural_mask = (~urban_mask) & (~periurban_mask)
         
         # Calculate projected population with base rates
@@ -3039,16 +3103,17 @@ class SettlementProcessor:
         projected_rural = self.df.loc[rural_mask, base_pop_col].sum() * rural_growth
         total_projected = projected_urban + projected_periurban + projected_rural
         
-        # Calculate target growth for the target year
-        total_growth = pop_future / self.df[base_pop_col].sum()
-        step_growth_target = total_growth ** (1 / ((end_year - start_year) / time_step))
-        target_pop = self.df[base_pop_col].sum() * (step_growth_target ** ((current_year - start_year) / time_step))
+        # Calculate the target population for this year on a constant growth path from the
+        # start-year population to pop_future (works for any number of time steps)
+        start_pop = self.df[SET_POP + f"{start_year}"].sum()
+        target_pop = start_pop * (pop_future / start_pop) ** ((current_year - start_year) / (end_year - start_year))
+        step_growth_target = target_pop / self.df[base_pop_col].sum()  # growth factor over this step
         
         # Calculate scaling factor to align with target
         scaling_factor = target_pop / total_projected
         
         # Apply scaled growth rates
-        self.df[SET_POP + f"{current_year}"] = 0
+        self.df[SET_POP + f"{current_year}"] = 0.  # float, so the scaled values below fit
         self.df.loc[urban_mask, SET_POP + f"{current_year}"] = (
             self.df.loc[urban_mask, base_pop_col] * urban_growth * scaling_factor
         )
@@ -3077,11 +3142,17 @@ class SettlementProcessor:
 
         return self.df
 
-    def population_projection_workflow(self, urban_ratio_start_year, urban_ratio_end_year, start_year, current_year, end_year,
-                                       pop_future, years_of_analysis, time_step, pop_start_year):
+    def population_projection_workflow(self, urban_ratio_start_year, urban_ratio_end_year, start_year, current_year,
+                                       end_year, pop_future, years_of_analysis, time_step, pop_start_year,
+                                       urban_growth_rate=DEFAULT_URBAN_GROWTH_RATE,
+                                       periurban_growth_rate=DEFAULT_PERIURBAN_GROWTH_RATE,
+                                       rural_growth_rate=DEFAULT_RURAL_GROWTH_RATE,
+                                       periurban_min_dist_km=DEFAULT_PERIURBAN_MIN_DIST_KM,
+                                       periurban_max_dist_km=DEFAULT_PERIURBAN_MAX_DIST_KM,
+                                       urban_scaling_params=None, urban_coefficients=None):
         """
         Integrated workflow for urban classification and population projection
-    
+
         Parameters:
         - urban_ratio_start_year: Urban population ratio at the start year
         - urban_ratio_end_year: Projected urban population ratio for the end year
@@ -3089,19 +3160,22 @@ class SettlementProcessor:
         - end_year: Final year of projection
         - pop_future: Total projected population at the end of analysis
         - years_of_analysis: List of years to project population for
-    
+        - urban_growth_rate, periurban_growth_rate, rural_growth_rate: annual growth rates (decimals)
+        - periurban_min_dist_km, periurban_max_dist_km: distance band (km) from urban that counts as peri-urban
+        - urban_scaling_params, urban_coefficients: logistic regression settings (base feature names)
+
         Returns:
         - Modified DataFrame with projected populations
         """
         # Step 1: Calculate distance to urban settlements
         print('Calculating distance to urban for year', current_year, time.ctime())
         self.calculate_distance_to_urban(start_year=start_year, current_year=current_year, time_step=time_step)
-    
+
         # Step 2: Calculate grid distance to current electrification
         print('Calculating distance to grid for year', current_year, time.ctime())
         self.calculate_grid_dist_current(current_year=current_year)
 
-                # Step 4: Urban Classification
+        # Step 3: Urban Classification
         # Classify grid cells based on urban probability
         print('Running reclassification for year', current_year, time.ctime())
         self.calibrate_logistic_urban(
@@ -3110,11 +3184,13 @@ class SettlementProcessor:
             start_year=start_year,
             end_year=end_year,
             time_step=time_step,
-            current_year=current_year
+            current_year=current_year,
+            scaling_params=urban_scaling_params,
+            coefficients=urban_coefficients,
         )
 
-        # Step 3: Population Projection for the next year of analysis
-        if current_year < end_year:        
+        # Step 4: Population Projection for the next year of analysis
+        if current_year < end_year:
             print('Projecting population for year', current_year + time_step, time.ctime())
             self.project_pop_yearly_growth(
                 pop_future=pop_future,
@@ -3123,6 +3199,11 @@ class SettlementProcessor:
                 time_step=time_step,
                 current_year=current_year + time_step,
                 pop_start_year=pop_start_year,
-                end_year=end_year
-            )        
+                end_year=end_year,
+                urban_growth_rate=urban_growth_rate,
+                periurban_growth_rate=periurban_growth_rate,
+                rural_growth_rate=rural_growth_rate,
+                periurban_min_dist_km=periurban_min_dist_km,
+                periurban_max_dist_km=periurban_max_dist_km,
+            )
         return self.df
